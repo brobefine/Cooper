@@ -1,0 +1,93 @@
+name: Update Static AI Data
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Max new AI insight cards to generate in this run'
+        required: false
+        default: '40'
+      langs:
+        description: 'Comma-separated languages (en,ru)'
+        required: false
+        default: 'en,ru'
+      pages:
+        description: 'TMDB discovery pages per feed'
+        required: false
+        default: '3'
+      delay:
+        description: 'Delay in seconds between AI requests'
+        required: false
+        default: '1.5'
+
+concurrency:
+  group: update-ai-data
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-ai-data:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout generator tools
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools/ai_data
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Checkout existing ai-data branch (if present)
+        shell: bash
+        run: |
+          mkdir -p ai_work
+          git clone --depth 1 --branch ai-data "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ai_work || (
+            cd ai_work
+            git init -b ai-data
+          )
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate incremental AI insight cards
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          COOPER_API_URL: ${{ secrets.COOPER_API_URL }}
+          COOPER_API_TOKEN: ${{ secrets.COOPER_API_TOKEN }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_API_BASE_URL: ${{ vars.AI_API_BASE_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
+        run: |
+          python tools/ai_data/generate_ai_data.py \
+            --out-dir ai_work \
+            --langs "${{ github.event.inputs.langs || 'en,ru' }}" \
+            --limit "${{ github.event.inputs.limit || '40' }}" \
+            --pages "${{ github.event.inputs.pages || '3' }}" \
+            --delay "${{ github.event.inputs.delay || '1.5' }}"
+
+      - name: Commit and push ai-data branch
+        working-directory: ai_work
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -d "ai" ]; then
+            echo "No ai/ directory produced."
+            exit 0
+          fi
+          git config user.name "cooper-ai-bot[bot]"
+          git config user.email "cooper-ai-bot[bot]@users.noreply.github.com"
+          git add ai/
+          if git diff --cached --quiet; then
+            echo "No new AI insight cards generated."
+            exit 0
+          fi
+          git commit -m "chore(ai-data): incremental static insights update"
+          git remote remove origin 2>/dev/null || true
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push -u origin ai-data
