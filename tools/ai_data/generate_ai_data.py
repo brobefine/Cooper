@@ -3,6 +3,7 @@
 
 Fetches popular/top-rated/trending TMDB catalog entries (directly via
 TMDB_API_KEY or via Cooper Cloudflare Worker COOPER_API_URL + COOPER_API_TOKEN),
+grounds spoilers with the real Plot/Сюжет section from Wikipedia when available,
 generates compact versioned JSON cards via any OpenAI-compatible Chat
 Completions endpoint (default: Google Gemini), and writes sharded static files
 suitable for serving over GitHub raw / jsDelivr CDN with zero user API keys and
@@ -19,6 +20,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -56,6 +58,11 @@ ALLOWED_MOODS = [
     "visceral",
     "whimsical",
 ]
+
+PLOT_SECTION_RE = re.compile(
+    r"(?ms)^==\s*(?:Plot|Plot summary|Synopsis|Story|Сюжет|Содержание|Краткое содержание)\s*==\s*\n(.*?)(?=^==[^=]|\Z)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -107,7 +114,7 @@ def http_json(
     retries: int = 2,
 ) -> Any:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req_headers = {"User-Agent": "Cooper-AI-Data-Bot/1.0"}
+    req_headers = {"User-Agent": "Cooper-AI-Data-Bot/1.0 (https://github.com/brobefine/Cooper)"}
     if payload is not None:
         req_headers["Content-Type"] = "application/json"
     if headers:
@@ -138,6 +145,77 @@ def http_json(
                 attempt += 1
                 continue
             raise
+
+
+def _query_wikipedia_plot(wiki_lang: str, query_title: str, year: str, kind: str) -> str:
+    if not query_title:
+        return ""
+    api = f"https://{wiki_lang}.wikipedia.org/w/api.php"
+    kind_word = (
+        ("фильм" if kind == "movie" else "сериал")
+        if wiki_lang == "ru"
+        else ("film" if kind == "movie" else "TV series")
+    )
+    search_query = f'"{query_title}" {year} {kind_word}'.strip()
+    try:
+        search_url = f"{api}?{urllib.parse.urlencode({'action': 'query', 'list': 'search', 'srsearch': search_query, 'srlimit': '3', 'format': 'json'})}"
+        search_res = http_json(search_url, timeout=10.0, retries=1)
+        hits = (search_res.get("query") or {}).get("search") or []
+        if not hits:
+            return ""
+
+        norm_target = re.sub(r"[^a-zа-яё0-9]+", "", query_title.lower())
+        best_title = ""
+        for hit in hits:
+            page_title = str(hit.get("title") or "")
+            norm_page = re.sub(r"[^a-zа-яё0-9]+", "", page_title.lower())
+            if norm_target and (norm_target in norm_page or norm_page in norm_target):
+                best_title = page_title
+                break
+        if not best_title:
+            best_title = str(hits[0].get("title") or "")
+        if not best_title:
+            return ""
+
+        extract_url = f"{api}?{urllib.parse.urlencode({'action': 'query', 'prop': 'extracts', 'explaintext': '1', 'redirects': '1', 'titles': best_title, 'format': 'json'})}"
+        extract_res = http_json(extract_url, timeout=12.0, retries=1)
+        pages = (extract_res.get("query") or {}).get("pages") or {}
+        for page in pages.values():
+            text = str(page.get("extract") or "")
+            if not text:
+                continue
+            match = PLOT_SECTION_RE.search(text)
+            if match:
+                plot = re.sub(r"\n{3,}", "\n\n", match.group(1)).strip()
+                if len(plot) >= 180:
+                    return plot[:4200]
+    except Exception:
+        return ""
+    return ""
+
+
+def fetch_wikipedia_plot(
+    *,
+    title: str,
+    original_title: str,
+    year: str,
+    kind: str,
+    lang: str,
+) -> str:
+    """Fetch a factual Plot/Сюжет section from Wikipedia (ru/en fallback)."""
+    attempts: list[tuple[str, str]] = []
+    if lang == "ru":
+        attempts.append(("ru", title))
+        attempts.append(("en", original_title or title))
+    else:
+        attempts.append(("en", original_title or title))
+        if title and title != original_title:
+            attempts.append(("en", title))
+    for wiki_lang, q in attempts:
+        plot = _query_wikipedia_plot(wiki_lang, q, year, kind)
+        if plot:
+            return plot
+    return ""
 
 
 def collect_catalog_candidates(
@@ -176,6 +254,16 @@ def collect_catalog_candidates(
                     seen.add((kind, tid))
                     ordered.append((kind, tid))
     return ordered
+
+
+def _is_released(release_date: str) -> bool:
+    if len(release_date) < 10:
+        return False
+    try:
+        rel = dt.date.fromisoformat(release_date[:10])
+        return rel <= dt.date.today()
+    except ValueError:
+        return False
 
 
 def fetch_title_context(
@@ -221,14 +309,30 @@ def fetch_title_context(
         if content:
             reviews.append(content[:450])
 
+    released = _is_released(release)
+    wiki_plot = (
+        fetch_wikipedia_plot(
+            title=title,
+            original_title=original_title,
+            year=year,
+            kind=kind,
+            lang=lang,
+        )
+        if released
+        else ""
+    )
+
     return {
         "id": tmdb_id,
         "kind": kind,
         "title": title,
         "original_title": original_title,
+        "release_date": release,
+        "is_released": released,
         "year": year,
         "genres": genres,
         "overview": overview,
+        "wikipedia_plot": wiki_plot,
         "vote_average": details.get("vote_average", 0.0),
         "reviews_sample": reviews,
         "tmdb_recommendations": recs,
@@ -259,18 +363,25 @@ def generate_insight_card(
     system_prompt = (
         "You are an editorial cinema analyst for the Cooper media center. "
         "Return ONLY valid JSON matching the exact schema requested. "
-        "Be concise, insightful, neutral, and never include markdown fences."
+        "Be concrete, factual, concise, and never include markdown fences. "
+        "Never pad with vague filler or generic thematic clichés."
     )
     user_prompt = (
         f"Write editorial insights in {language_name} for:\n"
         f"{json.dumps(context, ensure_ascii=False)}\n\n"
         "Return a single JSON object with keys:\n"
-        '- "hook": string (1-2 crisp spoiler-free sentences describing tone and appeal)\n'
+        '- "hook": string (1-2 crisp spoiler-free sentences describing premise, tone, and appeal)\n'
         f'- "moods": array of 2-4 lowercase tags chosen strictly from {json.dumps(ALLOWED_MOODS)}\n'
-        '- "audience_consensus": string (2-3 sentences summarizing viewer & critic reception)\n'
-        '- "pros": array of 2-3 short strengths (<= 8 words each)\n'
-        '- "cons": array of 1-2 short caveats (<= 8 words each)\n'
-        '- "breakdown_spoiler": string (3-5 sentences analyzing themes, subtext, or ending — spoilers allowed)\n'
+        '- "audience_consensus": string (2-3 sentences summarizing real viewer & critic reception)\n'
+        '- "pros": array of 2-3 short concrete strengths (<= 8 words each)\n'
+        '- "cons": array of 1-2 short concrete caveats (<= 8 words each)\n'
+        '- "breakdown_spoiler": string — a CONCRETE, chronological full-plot retelling WITH SPOILERS '
+        "(5-8 sentences): name the main characters, retell what actually happens from beginning through "
+        "the main twist/climax, and explicitly explain the EXACT ending (who wins, who dies/betrays, "
+        "how the conflict resolves). Use `wikipedia_plot` when provided, or your factual knowledge if the "
+        "film/series is already released and you know the real plot. STRICTLY FORBIDDEN: vague abstract "
+        "fluff like 'explores themes of fate/humanity' or speculation. If `is_released` is false OR the "
+        'actual plot & ending are genuinely unknown/unreleased, return an empty string "" for "breakdown_spoiler".\n'
     )
 
     endpoint = f"{ai_base_url.rstrip('/')}/chat/completions"
@@ -280,7 +391,7 @@ def generate_insight_card(
         headers={"Authorization": f"Bearer {ai_api_key}"},
         payload={
             "model": ai_model,
-            "temperature": 0.4,
+            "temperature": 0.3,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -297,8 +408,11 @@ def generate_insight_card(
         for m in parsed.get("moods", [])
         if str(m).strip().lower() in ALLOWED_MOODS
     ]
-    # Deduplicate moods while preserving order
     moods = list(dict.fromkeys(raw_moods))[:4]
+
+    breakdown = str(parsed.get("breakdown_spoiler", "")).strip()
+    if not context.get("is_released"):
+        breakdown = ""
 
     card = {
         "v": SCHEMA_VERSION,
@@ -311,7 +425,7 @@ def generate_insight_card(
         "audience_consensus": str(parsed.get("audience_consensus", "")).strip(),
         "pros": [str(x).strip() for x in parsed.get("pros", []) if str(x).strip()][:3],
         "cons": [str(x).strip() for x in parsed.get("cons", []) if str(x).strip()][:2],
-        "breakdown_spoiler": str(parsed.get("breakdown_spoiler", "")).strip(),
+        "breakdown_spoiler": breakdown,
         "kindred_ids": context["tmdb_recommendations"][:6],
     }
     if not card["hook"] and not card["audience_consensus"]:
@@ -320,7 +434,7 @@ def generate_insight_card(
 
 
 def is_fresh(path: Path, max_age_days: int) -> bool:
-    if not path.exists():
+    if max_age_days <= 0 or not path.exists():
         return False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -383,6 +497,11 @@ def main() -> int:
     parser.add_argument("--max-age-days", type=int, default=90, help="Refresh interval")
     parser.add_argument("--delay", type=float, default=1.5, help="Seconds between AI calls")
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Regenerate existing cards even if they are fresh",
+    )
+    parser.add_argument(
         "--rebuild-index-only",
         action="store_true",
         help="Only rebuild ai/moods.json from existing cards",
@@ -418,9 +537,10 @@ def main() -> int:
         print("Error: --langs must include at least one of en,ru.", file=sys.stderr)
         return 2
 
+    max_age = 0 if args.force else args.max_age_days
     print(
         f"[info] TMDB source={tmdb.mode}; AI model={ai_model}; "
-        f"langs={','.join(langs)}; limit={args.limit}; pages={args.pages}"
+        f"langs={','.join(langs)}; limit={args.limit}; pages={args.pages}; force={args.force}"
     )
 
     candidates = collect_catalog_candidates(tmdb, pages=args.pages)
@@ -442,7 +562,7 @@ def main() -> int:
                 break
             shard = tmdb_id // 1000
             target = ai_root / lang / kind / str(shard) / f"{tmdb_id}.json"
-            if is_fresh(target, args.max_age_days):
+            if is_fresh(target, max_age):
                 skipped_fresh += 1
                 continue
             try:
@@ -463,7 +583,12 @@ def main() -> int:
                 )
                 generated += 1
                 consecutive_errors = 0
-                print(f"[ok] ({generated}/{args.limit}) {lang}/{kind}/{tmdb_id}: {ctx['title']}")
+                wiki_tag = "wiki" if ctx["wikipedia_plot"] else "no-wiki"
+                spoiler_tag = "spoiler" if card["breakdown_spoiler"] else "no-spoiler"
+                print(
+                    f"[ok] ({generated}/{args.limit}) {lang}/{kind}/{tmdb_id} "
+                    f"[{wiki_tag},{spoiler_tag}]: {ctx['title']}"
+                )
                 if args.delay > 0:
                     time.sleep(args.delay)
             except urllib.error.HTTPError as exc:

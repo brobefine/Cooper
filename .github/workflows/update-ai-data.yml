@@ -21,6 +21,11 @@ on:
         description: 'Delay in seconds between AI requests'
         required: false
         default: '1.5'
+      force:
+        description: 'Force regenerate existing fresh cards'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: update-ai-data
@@ -69,7 +74,8 @@ jobs:
             --langs "${{ github.event.inputs.langs || 'en,ru' }}" \
             --limit "${{ github.event.inputs.limit || '40' }}" \
             --pages "${{ github.event.inputs.pages || '3' }}" \
-            --delay "${{ github.event.inputs.delay || '1.5' }}"
+            --delay "${{ github.event.inputs.delay || '1.5' }}" \
+            ${{ github.event.inputs.force == 'true' && '--force' || '' }}
 
       - name: Commit and push ai-data branch
         working-directory: ai_work
